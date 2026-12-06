@@ -1,0 +1,16 @@
+{
+  "name": "flowsint-mcp",
+  "version": "1.0.0",
+  "description": "MCP server for Flowsint CTI graphs: import entities, create relationships, and health-check sketches using built-in node types (Domain, Ip, Username, Phrase).",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "type": "commonjs",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "axios": "^1.22.0",
+    "zod": "^4.6.7"
+  }
+}
