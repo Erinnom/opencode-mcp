@@ -166,7 +166,8 @@ function nodePayload({ label, entry, fields, value, note, x, y }) {
   return {
     id: buildNodeId(label),
     nodeLabel: label,
-    nodeType: entry.type,
+    // Store node types lowercase, like the Flowsint web UI does.
+    nodeType: String(entry.type).toLowerCase(),
     x: x || 0,
     y: y || 0,
     nodeSize: 5,
@@ -214,7 +215,7 @@ const server = new McpServer(
       tools: {},
     },
     instructions:
-      "Flowsint CTI graph tools. Import entities with flowsint_import_bulk, create relationships with flowsint_add_edge, remove nodes with flowsint_delete_node, and verify readability with flowsint_graph_health. Node types must be real Flowsint registry types (call flowsint_list_types for the current list with required fields); unknown types break graph loading (HTTP 500). Each type has a primary field (label key) and required fields — pass extra data in the fields object.",
+      "Flowsint CTI graph tools. Import entities with flowsint_import_bulk, create relationships with flowsint_add_edge, remove nodes with flowsint_delete_node, and verify readability with flowsint_graph_health. Node types must be real Flowsint registry types (call flowsint_list_types for the current list with required fields); unknown types break graph loading (HTTP 500). Type matching is case-insensitive and nodes are stored with lowercase type names. Each type has a primary field (label key) and required fields — pass extra data in the fields object.",
   }
 );
 
@@ -615,7 +616,7 @@ server.registerTool(
   "flowsint_list_types",
   {
     description:
-      "List the Flowsint node type registry (type, primary field, required fields, field count). Use this to pick valid node types and know which fields are required before adding nodes.",
+      "List the Flowsint node type registry (type, primary field, required fields, field count). Use this to pick valid node types and know which fields are required before adding nodes. Type names are case-insensitive; nodes are stored with lowercase type names (e.g. registry \"Email\" is stored as \"email\").",
     inputSchema: z.object({
       refresh: z.boolean().optional().describe("Force a refresh of the cached registry"),
     }),
@@ -641,7 +642,7 @@ server.registerTool(
   "flowsint_add_node",
   {
     description:
-      "Add a node to a Flowsint sketch. The type must be a real registry type (call flowsint_list_types); legacy aliases are accepted (IP→Ip, URL→Website, Text/Hash/CVE/TTP/Tool→Phrase). Pass extra data in fields (keyed by registry field names); the primary field is filled from value or label when omitted. Required fields are validated.",
+      "Add a node to a Flowsint sketch. The type must be a real registry type (call flowsint_list_types); matching is case-insensitive and legacy aliases are accepted (IP→Ip, URL→Website, Text/Hash/CVE/TTP/Tool→Phrase). Nodes are stored with lowercase type names, like the web UI. Pass extra data in fields (keyed by registry field names); the primary field is filled from value or label when omitted. Required fields are validated.",
     inputSchema: z.object({
       sketch_id: z.string().describe("Sketch ID to add the node to"),
       label: z.string().describe("Node label (display name on the graph)"),
@@ -680,7 +681,7 @@ server.registerTool(
     }
     const result = await flowsintPostRequest(`/api/sketches/${args.sketch_id}/nodes/add`, payload);
     return result.success
-      ? textResult({ ...result.data, elementId: addedNodeId(result), nodeLabel: args.label, nodeType: entry.type })
+      ? textResult({ ...result.data, elementId: addedNodeId(result), nodeLabel: args.label, nodeType: payload.nodeType })
       : errorResult(result.error, { status: result.status });
   }
 );
