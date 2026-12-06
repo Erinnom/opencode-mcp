@@ -50,4 +50,4 @@ Tokens and instance URLs stay in the local opencode config (gitignored), never i
 
 ## License
 
-[CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) — Attribution-NonCommercial
+[Apache License 2.0](http://www.apache.org/licenses/LICENSE-2.0) — permissive with patent grant and termination clause
