@@ -47,3 +47,7 @@ Point `~/.config/opencode/opencode.jsonc` at this directory:
 ```
 
 Tokens and instance URLs stay in the local opencode config (gitignored), never in this repo.
+
+## License
+
+[CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) — Attribution-NonCommercial
