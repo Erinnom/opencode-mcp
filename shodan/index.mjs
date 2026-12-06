@@ -8,12 +8,38 @@
  * No API key required.
  */
 
+import net from "node:net";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
 const BASE = "https://internetdb.shodan.io";
 const SHODAN_HOST_URL = "https://www.shodan.io/host";
+
+// Input checks: tool arguments are interpolated into URL path segments, so
+// they must never contain URL metacharacters ("/", "?", "#", ...).
+// Strict schema-level checks reject anything else before any request is
+// made, with an actionable message the model can self-correct from.
+const ipSchema = z
+  .string()
+  .max(45, "Invalid IP address: longer than 45 characters.")
+  .refine(
+    (v) => net.isIP(v) !== 0,
+    "Invalid IP address. Provide a bare IPv4 (e.g. 192.0.2.1) or IPv6 (e.g. 2001:db8::1) address — no port, path, or CIDR suffix."
+  )
+  .describe("IPv4 or IPv6 address to look up");
+
+// Bare domain: labels of [A-Za-z0-9-] (not starting/ending with a hyphen),
+// at least one dot, alphabetic TLD of 2-63 chars, total length <= 253.
+const DOMAIN_RE =
+  /^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$/;
+const domainSchema = z
+  .string()
+  .regex(
+    DOMAIN_RE,
+    "Invalid domain name. Provide a bare domain (e.g. example.com) — no protocol, path, port, or wildcard."
+  )
+  .describe("Domain name to look up");
 
 const server = new McpServer({
   name: "shodan-public",
@@ -41,7 +67,7 @@ server.registerTool(
     name: "ip_lookup",
     description: "Look up an IP address using Shodan's public internetdb API. Returns open ports, hostnames, CPEs, and vulnerability tags.",
     inputSchema: z.object({
-      ip: z.string().describe("IPv4 address to look up"),
+      ip: ipSchema,
     }),
   },
   async ({ ip }) => {
@@ -66,7 +92,7 @@ server.registerTool(
     name: "shodan_host",
     description: "Fetch the full Shodan web page for an IP address. Returns the HTML content of the host profile page.",
     inputSchema: z.object({
-      ip: z.string().describe("IPv4 address to look up"),
+      ip: ipSchema,
     }),
   },
   async ({ ip }) => {
@@ -91,7 +117,7 @@ server.registerTool(
     name: "domain_info",
     description: "Find Shodan entries for a domain by searching for it. Returns the web page HTML.",
     inputSchema: z.object({
-      domain: z.string().describe("Domain name to look up"),
+      domain: domainSchema,
     }),
   },
   async ({ domain }) => {
@@ -116,7 +142,7 @@ server.registerTool(
     name: "reverse_dns",
     description: "Perform reverse DNS lookup for an IP using Shodan's internetdb endpoint.",
     inputSchema: z.object({
-      ip: z.string().describe("IPv4 address"),
+      ip: ipSchema,
     }),
   },
   async ({ ip }) => {
