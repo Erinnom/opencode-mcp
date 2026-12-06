@@ -63,24 +63,92 @@ async function flowsintPostRequest(path, data = null, auth = null, isFormData = 
 }
 
 // --- Graph helpers -----------------------------------------------------------
-// Flowsint only resolves its built-in node types. Any custom type makes the
-// whole sketch graph return 500, so every CTI entity is mapped to a built-in.
-// Note: the built-in text type is "Phrase" (there is no built-in "Text").
-const NATIVE_TYPES = {
-  Domain: { type: "Domain", field: "domain", color: "#3498db" },
-  IP: { type: "Ip", field: "address", color: "#e74c3c" },
-  Ip: { type: "Ip", field: "address", color: "#e74c3c" },
-  Username: { type: "Username", field: "value", color: "#95a5a6" },
-  Hash: { type: "Username", field: "value", color: "#95a5a6" },
-  CVE: { type: "Username", field: "value", color: "#95a5a6" },
-  TTP: { type: "Username", field: "value", color: "#95a5a6" },
-  Tool: { type: "Username", field: "value", color: "#95a5a6" },
-  Organization: { type: "Username", field: "value", color: "#95a5a6" },
-  URL: { type: "Username", field: "value", color: "#95a5a6" },
-  Text: { type: "Phrase", field: "text", color: "#bdc3c7" },
-  Phrase: { type: "Phrase", field: "text", color: "#bdc3c7" },
+// Flowsint only resolves node types that exist in its type registry
+// (/api/types?flat=true). Any unknown type makes the whole sketch graph
+// return 500, so node types are validated against the live registry.
+// The registry is fetched dynamically and cached, so new instance types
+// (Email, Website, Malware, CryptoWallet, ...) work without code changes.
+
+// Convenience aliases for legacy CTI names -> real registry types.
+const TYPE_ALIASES = {
+  ip: "Ip",
+  url: "Website",
+  text: "Phrase",
+  hash: "Phrase",
+  cve: "Phrase",
+  ttp: "Phrase",
+  tool: "Phrase",
 };
-const NATIVE_TYPE_NAMES = new Set(["Domain", "Ip", "Username", "Phrase"]);
+
+let typeRegistry = null; // Map<typeName, {type, labelKey, icon, description, fields:[{name,required}], required:[names]}>
+let registryFetchedAt = 0;
+const REGISTRY_TTL_MS = 5 * 60 * 1000;
+
+async function getTypeRegistry(force = false) {
+  if (!force && typeRegistry && Date.now() - registryFetchedAt < REGISTRY_TTL_MS) {
+    return typeRegistry;
+  }
+  const res = await flowsintListRequest("/api/types?flat=true");
+  if (!res.success) {
+    if (typeRegistry) return typeRegistry; // stale cache beats a hard failure
+    throw new Error(`Cannot load Flowsint type registry: ${res.error}`);
+  }
+  const map = new Map();
+  for (const t of res.data || []) {
+    if (!t || !t.type || map.has(t.type)) continue; // registry can list duplicates; keep first
+    map.set(t.type, {
+      type: t.type,
+      labelKey: t.label_key,
+      icon: t.icon || null,
+      description: t.description || "",
+      fields: (t.fields || []).map((f) => ({ name: f.name, required: !!f.required })),
+      required: (t.fields || []).filter((f) => f.required).map((f) => f.name),
+    });
+  }
+  typeRegistry = map;
+  registryFetchedAt = Date.now();
+  return map;
+}
+
+// Resolve a user-supplied type name to a registry entry.
+// Accepts exact names, case-insensitive names, and legacy aliases.
+// Throws an Error with .validTypes when the type does not exist.
+async function resolveType(name, { force = false } = {}) {
+  const registry = await getTypeRegistry(force);
+  const raw = String(name || "").trim();
+  if (registry.has(raw)) return registry.get(raw);
+  const lower = raw.toLowerCase();
+  for (const [typeName, entry] of registry) {
+    if (typeName.toLowerCase() === lower) return entry;
+  }
+  const aliasTarget = TYPE_ALIASES[lower];
+  if (aliasTarget && registry.has(aliasTarget)) return registry.get(aliasTarget);
+  const err = new Error(
+    `Unknown node type "${raw}". Valid types: ${[...registry.keys()].sort().join(", ")}. ` +
+      "Unknown types break graph loading (HTTP 500), so they are rejected."
+  );
+  err.validTypes = [...registry.keys()].sort();
+  throw err;
+}
+
+// Build nodeProperties for a type: merge user fields, fill the primary
+// (label_key) field from value/label when missing, then check required fields.
+function buildNodeProperties(entry, { fields, value, label }) {
+  const props = { ...(fields || {}) };
+  if (entry.labelKey && props[entry.labelKey] === undefined) {
+    props[entry.labelKey] = value !== undefined && value !== "" ? value : label;
+  }
+  const missing = entry.required.filter((f) => props[f] === undefined || props[f] === "");
+  if (missing.length) {
+    const err = new Error(
+      `Type "${entry.type}" requires field(s): ${missing.join(", ")}. ` +
+        `Provide them in "fields" (or set the primary field "${entry.labelKey}" via "value").`
+    );
+    err.missingFields = missing;
+    throw err;
+  }
+  return props;
+}
 
 function buildNodeId(label) {
   return `mcp_${crypto.createHash("sha1").update(String(label)).digest("hex").substring(0, 16)}`;
@@ -94,17 +162,16 @@ function buildLabelIndex(graph) {
   return map;
 }
 
-function nodePayload({ label, type, value, note, x, y }) {
-  const tm = NATIVE_TYPES[type] || NATIVE_TYPES.Text;
+function nodePayload({ label, entry, fields, value, note, x, y }) {
   return {
     id: buildNodeId(label),
     nodeLabel: label,
-    nodeType: tm.type,
+    nodeType: entry.type,
     x: x || 0,
     y: y || 0,
     nodeSize: 5,
     nodeShape: "circle",
-    nodeColor: tm.color,
+    nodeColor: null, // let Flowsint color nodes by type
     nodeIcon: null,
     nodeImage: null,
     nodeFlag: null,
@@ -113,7 +180,7 @@ function nodePayload({ label, type, value, note, x, y }) {
       note: note || "",
       created_at: new Date().toISOString(),
     },
-    nodeProperties: { [tm.field]: value || label },
+    nodeProperties: buildNodeProperties(entry, { fields, value, label }),
   };
 }
 
@@ -140,14 +207,14 @@ const server = new McpServer(
     version: "1.0.0",
     title: "Flowsint CTI",
     description:
-      "Import CTI entities, build relationships and health-check Flowsint graphs. Always uses built-in node types (Domain, Ip, Username, Phrase) so the graph stays readable.",
+      "Import CTI entities, build relationships and health-check Flowsint graphs. Node types must exist in the Flowsint type registry (see flowsint_list_types): Phrase, Location, Individual, Username, Organization, Phone, Email, SocialAccount, Message, ASN, CIDR, Domain, Website, Ip, Port, DNSRecord, SSLCertificate, WebTracker, Credential, Session, Device, Malware, Weapon, Document, File, BankAccount, CreditCard, Leak, CryptoWallet, CryptoWalletTransaction, CryptoNFT. Unknown types make the graph return 500, so they are rejected.",
   },
   {
     capabilities: {
       tools: {},
     },
     instructions:
-      "Flowsint CTI graph tools. Import entities with flowsint_import_bulk, create relationships with flowsint_add_edge, remove nodes with flowsint_delete_node, and verify readability with flowsint_graph_health. Always use built-in node types: Domain, Ip, Username, Phrase (never custom types).",
+      "Flowsint CTI graph tools. Import entities with flowsint_import_bulk, create relationships with flowsint_add_edge, remove nodes with flowsint_delete_node, and verify readability with flowsint_graph_health. Node types must be real Flowsint registry types (call flowsint_list_types for the current list with required fields); unknown types break graph loading (HTTP 500). Each type has a primary field (label key) and required fields — pass extra data in the fields object.",
   }
 );
 
@@ -533,7 +600,7 @@ server.registerTool(
 server.registerTool(
   "flowsint_list_custom_types",
   {
-    description: "List custom types (diagnostic only). This instance should have none: custom types break graph resolution, so always use built-in types (Domain, Ip, Username, Phrase, ...).",
+    description: "List custom types defined on the Flowsint instance. Node types used in sketches must exist in the type registry (see flowsint_list_types); unknown types break graph resolution (HTTP 500).",
     inputSchema: z.object({}),
   },
   async () => {
@@ -545,34 +612,75 @@ server.registerTool(
 );
 
 server.registerTool(
+  "flowsint_list_types",
+  {
+    description:
+      "List the Flowsint node type registry (type, primary field, required fields, field count). Use this to pick valid node types and know which fields are required before adding nodes.",
+    inputSchema: z.object({
+      refresh: z.boolean().optional().describe("Force a refresh of the cached registry"),
+    }),
+  },
+  async (args) => {
+    try {
+      const registry = await getTypeRegistry(!!args.refresh);
+      const types = [...registry.values()].map((t) => ({
+        type: t.type,
+        primaryField: t.labelKey,
+        requiredFields: t.required,
+        fieldCount: t.fields.length,
+        description: t.description,
+      }));
+      return textResult({ count: types.length, types });
+    } catch (e) {
+      return errorResult(e.message);
+    }
+  }
+);
+
+server.registerTool(
   "flowsint_add_node",
   {
-    description: "Add a node to a Flowsint sketch using a built-in type: Domain (field: domain), Ip (field: address), Username (field: value), Phrase (field: text). For CTI entities, map: IPs→Ip, Hashes/CVEs/TTPs/Tools/Organizations/URLs→Username, free text→Phrase.",
+    description:
+      "Add a node to a Flowsint sketch. The type must be a real registry type (call flowsint_list_types); legacy aliases are accepted (IP→Ip, URL→Website, Text/Hash/CVE/TTP/Tool→Phrase). Pass extra data in fields (keyed by registry field names); the primary field is filled from value or label when omitted. Required fields are validated.",
     inputSchema: z.object({
       sketch_id: z.string().describe("Sketch ID to add the node to"),
       label: z.string().describe("Node label (display name on the graph)"),
-      type: z.enum(["Domain", "Ip", "Username", "Phrase"]).describe("Flowsint built-in type"),
-      field_name: z.string().describe("The primary data field (domain/address/value/text)"),
-      field_value: z.string().describe("The actual data value"),
+      type: z.string().describe("Flowsint node type, e.g. Domain, Ip, Email, Website, Organization, Malware (see flowsint_list_types)"),
+      value: z.string().optional().describe("Primary value; fills the type's primary field (defaults to label)"),
+      fields: z.record(z.string()).optional().describe("Additional field values keyed by registry field name, e.g. {\"city\": \"Paris\"}"),
+      field_name: z.string().optional().describe("Legacy: single field name"),
+      field_value: z.string().optional().describe("Legacy: single field value"),
       note: z.string().optional().describe("Optional note for metadata"),
       x: z.number().default(100).describe("X position"),
       y: z.number().default(100).describe("Y position"),
     }),
   },
   async (args) => {
-    const payload = nodePayload({
-      label: args.label,
-      type: args.type,
-      value: args.field_value,
-      note: args.note,
-      x: args.x,
-      y: args.y,
-    });
-    // Respect an explicit primary field name when provided.
-    payload.nodeProperties = { [args.field_name]: args.field_value };
+    let entry;
+    try {
+      entry = await resolveType(args.type);
+    } catch (e) {
+      return errorResult(e.message, e.validTypes ? { validTypes: e.validTypes } : undefined);
+    }
+    const fields = { ...(args.fields || {}) };
+    if (args.field_name) fields[args.field_name] = args.field_value;
+    let payload;
+    try {
+      payload = nodePayload({
+        label: args.label,
+        entry,
+        fields,
+        value: args.value,
+        note: args.note,
+        x: args.x,
+        y: args.y,
+      });
+    } catch (e) {
+      return errorResult(e.message, e.missingFields ? { missingFields: e.missingFields } : undefined);
+    }
     const result = await flowsintPostRequest(`/api/sketches/${args.sketch_id}/nodes/add`, payload);
     return result.success
-      ? textResult({ ...result.data, elementId: addedNodeId(result), nodeLabel: args.label })
+      ? textResult({ ...result.data, elementId: addedNodeId(result), nodeLabel: args.label, nodeType: entry.type })
       : errorResult(result.error, { status: result.status });
   }
 );
@@ -653,13 +761,17 @@ server.registerTool(
     }
     const nds = result.data.nds || [];
     const rls = result.data.rls || [];
-    // Compare against the instance's real built-in type registry.
-    const typesRes = await flowsintListRequest("/api/types?flat=true");
-    const validTypes =
-      typesRes.success && Array.isArray(typesRes.data)
-        ? new Set(typesRes.data.map((t) => t.type))
-        : NATIVE_TYPE_NAMES;
-    const nonNative = [...new Set(nds.map((n) => n.nodeType).filter((t) => !validTypes.has(t)))];
+    // Compare against the instance's real type registry (case-insensitive:
+    // nodes created from the web UI may store lowercase type names).
+    let validLower;
+    try {
+      validLower = new Set([...(await getTypeRegistry()).keys()].map((t) => t.toLowerCase()));
+    } catch {
+      validLower = new Set();
+    }
+    const nonNative = validLower.size
+      ? [...new Set(nds.map((n) => n.nodeType).filter((t) => !validLower.has(String(t).toLowerCase())))]
+      : [];
     return textResult({
       healthy: nonNative.length === 0,
       sketchId: args.sketch_id,
@@ -733,14 +845,16 @@ server.registerTool(
 server.registerTool(
   "flowsint_import_bulk",
   {
-    description: "Bulk import CTI entities and relationships into a sketch. Maps every CTI type to a Flowsint built-in type (Domain/Ip/Username/Phrase) so the graph always stays loadable. Skips entities/edges already present (idempotent).",
+    description:
+      "Bulk import CTI entities and relationships into a sketch. Entity types must be real Flowsint registry types (call flowsint_list_types); legacy aliases accepted (IP→Ip, URL→Website, Text/Hash/CVE/TTP/Tool→Phrase). Required fields are validated per type, so no entity can break the graph. Skips entities/edges already present (idempotent).",
     inputSchema: z.object({
       sketch_id: z.string().describe("Target sketch ID"),
       entities: z.array(
         z.object({
           label: z.string().describe("Display label"),
-          type: z.string().default("Text").describe("CTI type: Domain, IP, Hash, CVE, TTP, Tool, Organization, URL, Text (mapped to built-in Domain/Ip/Username/Phrase)"),
-          value: z.string().optional().describe("Primary value (defaults to label)"),
+          type: z.string().default("Phrase").describe("Flowsint node type (see flowsint_list_types), e.g. Domain, Ip, Email, Website, Organization"),
+          value: z.string().optional().describe("Primary value; fills the type's primary field (defaults to label)"),
+          fields: z.record(z.string()).optional().describe("Additional field values keyed by registry field name, e.g. {\"url\": \"https://x.example\", \"title\": \"X\"}"),
           note: z.string().optional().describe("Optional note"),
         })
       ),
@@ -781,14 +895,22 @@ server.registerTool(
         skippedNodes++;
         continue;
       }
-      const payload = nodePayload({
-        label: e.label,
-        type: e.type,
-        value: e.value,
-        note: e.note,
-        x: args.start_x + (i % args.per_row) * args.dx,
-        y: args.start_y + Math.floor(i / args.per_row) * args.dy,
-      });
+      let payload;
+      try {
+        const entry = await resolveType(e.type);
+        payload = nodePayload({
+          label: e.label,
+          entry,
+          fields: e.fields,
+          value: e.value,
+          note: e.note,
+          x: args.start_x + (i % args.per_row) * args.dx,
+          y: args.start_y + Math.floor(i / args.per_row) * args.dy,
+        });
+      } catch (err) {
+        failedNodes.push({ label: e.label, error: err.message });
+        continue;
+      }
       const r = await flowsintPostRequest(`/api/sketches/${args.sketch_id}/nodes/add`, payload);
       const id = addedNodeId(r);
       if (r.success && id) {
