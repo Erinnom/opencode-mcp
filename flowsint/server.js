@@ -215,7 +215,7 @@ const server = new McpServer(
       tools: {},
     },
     instructions:
-      "Flowsint CTI graph tools. Import entities with flowsint_import_bulk, create relationships with flowsint_add_edge, remove nodes with flowsint_delete_node, and verify readability with flowsint_graph_health. Node types must be real Flowsint registry types (call flowsint_list_types for the current list with required fields); unknown types break graph loading (HTTP 500). Type matching is case-insensitive and nodes are stored with lowercase type names. Each type has a primary field (label key) and required fields — pass extra data in the fields object.",
+      "Flowsint CTI graph tools. Import entities with flowsint_import_bulk, create relationships with flowsint_add_edge, edit nodes with flowsint_update_node, remove nodes with flowsint_delete_node, and verify readability with flowsint_graph_health. Node types must be real Flowsint registry types (call flowsint_list_types for the current list with required fields); unknown types break graph loading (HTTP 500). Type matching is case-insensitive and nodes are stored with lowercase type names. Each type has a primary field (label key) and required fields — pass extra data in the fields object.",
   }
 );
 
@@ -683,6 +683,169 @@ server.registerTool(
     return result.success
       ? textResult({ ...result.data, elementId: addedNodeId(result), nodeLabel: args.label, nodeType: payload.nodeType })
       : errorResult(result.error, { status: result.status });
+  }
+);
+
+server.registerTool(
+  "flowsint_update_node",
+  {
+    description:
+      "Update an existing node in a sketch: change its type (stored lowercase, like the web UI), rename it, merge field values, replace its metadata note, or move it. Identify the node by node_id or by its current label. Only the provided arguments are changed — the element ID, edges and all other properties are preserved. Type changes auto-fill the new type's primary field from the label and are rolled back automatically (graph re-verified) if the resulting node would not validate. Use flowsint_list_sketch_nodes to find IDs/labels.",
+    inputSchema: z.object({
+      sketch_id: z.string().describe("Sketch ID"),
+      node_id: z.string().optional().describe("Neo4j element ID of the node. Either node_id or label is required."),
+      label: z.string().optional().describe("Current node label (display name), resolved to the element ID automatically. Either node_id or label is required."),
+      new_type: z.string().optional().describe("New node type (registry type; case-insensitive, legacy aliases accepted). Stored lowercase, e.g. \"Domain\" → \"domain\"."),
+      new_label: z.string().optional().describe("New display label (rename the node)"),
+      fields: z.record(z.string()).optional().describe("Field values to merge into the node's properties, keyed by registry field name, e.g. {\"city\": \"Paris\"}"),
+      note: z.string().optional().describe("Replacement for the metadata note"),
+      x: z.number().optional().describe("New X position"),
+      y: z.number().optional().describe("New Y position"),
+    }),
+  },
+  async (args) => {
+    if (!args.node_id && !args.label) {
+      return errorResult("Provide node_id or label.");
+    }
+    const hasChange =
+      args.new_type !== undefined ||
+      args.new_label !== undefined ||
+      (args.fields && Object.keys(args.fields).length > 0) ||
+      args.note !== undefined ||
+      args.x !== undefined ||
+      args.y !== undefined;
+    if (!hasChange) {
+      return errorResult("Nothing to update: provide new_type, new_label, fields, note, x and/or y.");
+    }
+
+    // Fetch the graph to resolve the target node and read its current properties.
+    const graph = await flowsintListRequest(`/api/sketches/${args.sketch_id}/graph`);
+    if (!graph.success) {
+      return errorResult(graph.error, { status: graph.status, hint: "Graph not loadable." });
+    }
+    const nds = (graph.data && graph.data.nds) || [];
+    let target = args.node_id ? nds.find((n) => n.id === args.node_id) : null;
+    if (!target && args.label) {
+      const index = buildLabelIndex(graph.data);
+      const id = index.get(args.label);
+      if (id) target = nds.find((n) => n.id === id) || null;
+    }
+    if (!target) {
+      const needle = String(args.label || args.node_id || "").toLowerCase();
+      return errorResult("Node not found in sketch", {
+        nodeId: args.node_id || null,
+        label: args.label || null,
+        suggestions: nds
+          .map((n) => n.nodeLabel)
+          .filter((l) => String(l).toLowerCase().includes(needle))
+          .slice(0, 5),
+      });
+    }
+
+    // Resolve the new type against the live registry (case-insensitive + aliases).
+    let entry = null;
+    if (args.new_type !== undefined) {
+      try {
+        entry = await resolveType(args.new_type);
+      } catch (e) {
+        return errorResult(e.message, e.validTypes ? { validTypes: e.validTypes } : undefined);
+      }
+    }
+
+    // Snapshot the old state so we can roll back if a change breaks the graph.
+    const oldState = {
+      nodeType: target.nodeType,
+      nodeLabel: target.nodeLabel,
+      x: target.x,
+      y: target.y,
+      note: (target.nodeMetadata || {}).note,
+      props: target.nodeProperties || {},
+    };
+
+    const updates = {};
+    if (entry) updates.nodeType = String(entry.type).toLowerCase();
+    if (args.new_label !== undefined) updates.nodeLabel = args.new_label;
+    if (args.x !== undefined) updates.x = args.x;
+    if (args.y !== undefined) updates.y = args.y;
+    if (args.note !== undefined) updates.nodeMetadata = { note: args.note };
+
+    // Merge field updates. When changing type, make sure the new type's
+    // primary field exists (filled from the new/current label) and its
+    // required fields are satisfied — same guarantees as flowsint_add_node.
+    const fieldUpdates = { ...(args.fields || {}) };
+    if (entry) {
+      const current = target.nodeProperties || {};
+      if (
+        entry.labelKey &&
+        current[entry.labelKey] === undefined &&
+        fieldUpdates[entry.labelKey] === undefined
+      ) {
+        fieldUpdates[entry.labelKey] = args.new_label !== undefined ? args.new_label : target.nodeLabel;
+      }
+      const merged = { ...current, ...fieldUpdates };
+      const missing = entry.required.filter((f) => merged[f] === undefined || merged[f] === "");
+      if (missing.length) {
+        return errorResult(
+          `Type "${entry.type}" requires field(s): ${missing.join(", ")}. ` +
+            `The node does not have them — provide them in "fields".`,
+          { missingFields: missing }
+        );
+      }
+    }
+    if (Object.keys(fieldUpdates).length) updates.nodeProperties = fieldUpdates;
+
+    const result = await flowsintRequest("PUT", `/api/sketches/${args.sketch_id}/nodes/edit`, {
+      nodeId: target.id,
+      updates,
+    });
+    if (!result.success) {
+      return errorResult(result.error, { status: result.status });
+    }
+
+    // Type/field changes can make the node unloadable (the backend validates
+    // field values against the type's Pydantic model — e.g. Ip.address must
+    // be a valid IP — and a failing node makes the WHOLE graph return 500).
+    // Verify the graph still loads; if not, roll the node back. nodes/edit
+    // matches by element ID, so it works even on a broken graph.
+    const check = await flowsintListRequest(`/api/sketches/${args.sketch_id}/graph`);
+    if (!check.success) {
+      const rollback = {};
+      if (updates.nodeType !== undefined) rollback.nodeType = oldState.nodeType;
+      if (updates.nodeLabel !== undefined) rollback.nodeLabel = oldState.nodeLabel ?? null;
+      if (updates.x !== undefined) rollback.x = oldState.x ?? null;
+      if (updates.y !== undefined) rollback.y = oldState.y ?? null;
+      if (updates.nodeMetadata !== undefined) rollback.nodeMetadata = { note: oldState.note ?? null };
+      if (updates.nodeProperties) {
+        const restore = {};
+        for (const k of Object.keys(updates.nodeProperties)) {
+          restore[k] = oldState.props[k] !== undefined ? oldState.props[k] : null; // null removes the property
+        }
+        rollback.nodeProperties = restore;
+      }
+      const rb = await flowsintRequest("PUT", `/api/sketches/${args.sketch_id}/nodes/edit`, {
+        nodeId: target.id,
+        updates: rollback,
+      });
+      return errorResult(
+        "Update applied but broke graph loading — changes rolled back" +
+          (rb.success ? "" : " (ROLLBACK FAILED, manual fix needed: " + rb.error + ")"),
+        {
+          status: check.status,
+          rolledBack: rb.success,
+          hint:
+            'The new type likely rejects the derived/provided field value (e.g. Ip.address must be a valid IP, ' +
+            'Email.address a valid email). Provide valid values in "fields".',
+        }
+      );
+    }
+
+    return textResult({
+      updated: true,
+      elementId: target.id,
+      nodeLabel: updates.nodeLabel !== undefined ? updates.nodeLabel : target.nodeLabel,
+      nodeType: updates.nodeType !== undefined ? updates.nodeType : target.nodeType,
+      changes: updates,
+    });
   }
 );
 
