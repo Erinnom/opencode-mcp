@@ -41,17 +41,19 @@ Flowsint authenticates API calls with a JWT from username/password login
 vault entries are third-party enricher credentials) and no refresh endpoint,
 so tokens expire and must be renewed periodically.
 
-When calls start returning 401, run the renewal script in a terminal — it asks
-for credentials with hidden input, verifies the new token, and updates
-`FLOWSINT_TOKEN` in your OpenCode config (with a `.bak` backup). Credentials
-never pass through a model or shell history:
+When calls start returning 401, run the renewal script — in a terminal, or
+just ask your AI agent to run it: without a TTY the script opens a desktop
+terminal window automatically. Either way it prompts for credentials with
+hidden input, verifies the new token, and updates `FLOWSINT_TOKEN` in your
+OpenCode config (with a `.bak` backup). Credentials never pass through a
+model or shell history:
 
 ```bash
 ~/.config/opencode/mcp/flowsint/renew-token.sh
 ```
 
-Then restart OpenCode (or reconnect the flowsint MCP server) to pick up the
-new token.
+OpenCode reloads the flowsint MCP server automatically when the config
+changes; restart OpenCode if calls still fail.
 
 ## Configure in opencode
 
