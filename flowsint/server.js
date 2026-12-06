@@ -13,16 +13,24 @@ if (!FLOWSINT_BASE_URL) {
   process.exit(1);
 }
 
-// Session management
-let sessionToken = process.env.FLOWSINT_TOKEN || "";
-let authToken = ""; // OAuth token
+// Auth: Flowsint only accepts the JWT bearer token from POST /api/auth/token
+// (username/password login). There is no API-key auth for the API — the
+// /api/keys entries are vault credentials for third-party enrichers — and no
+// refresh endpoint. The token comes from FLOWSINT_TOKEN and is renewed
+// out-of-band with renew-token.sh; credentials never travel as tool arguments.
+const FLOWSINT_TOKEN = process.env.FLOWSINT_TOKEN || "";
+if (!FLOWSINT_TOKEN) {
+  console.error(
+    "flowsint-mcp: warning: FLOWSINT_TOKEN is not set — all calls will fail with 401. Run flowsint/renew-token.sh."
+  );
+}
 
 async function flowsintRequest(method, path, data = null, auth = null, isFormData = false) {
   const url = `${FLOWSINT_BASE_URL}${path}`;
   const headers = { "Content-Type": isFormData ? "application/x-www-form-urlencoded" : "application/json" };
 
   // Auth header
-  const token = auth || authToken || sessionToken;
+  const token = auth || FLOWSINT_TOKEN;
   if (token) {
     headers["Authorization"] = `Bearer ${token}`;
   }
@@ -220,49 +228,6 @@ const server = new McpServer(
 );
 
 // Register tools
-server.registerTool(
-  "flowsint_register",
-  {
-    description: "Register a new user account on Flowsint. Requires the web UI first to set up an account, then you can use login.",
-    inputSchema: z.object({
-      username: z.string().describe("Desired username"),
-      email: z.string().describe("Email address"),
-      password: z.string().describe("Password"),
-    }),
-  },
-  async (args) => {
-    const result = await flowsintPostRequest("/api/auth/register", args, null, true);
-    return result.success
-      ? { content: [{ type: "text", text: JSON.stringify(result.data, null, 2) }] }
-      : { content: [{ type: "text", text: `Error: ${result.error} (status ${result.status || "unknown"})` }], isError: true };
-  }
-);
-
-server.registerTool(
-  "flowsint_login",
-  {
-    description: "Authenticate with Flowsint using username/password. Returns a session token to use for other API calls. Use your Flowsint web UI credentials.",
-    inputSchema: z.object({
-      username: z.string().describe("Username or email"),
-      password: z.string().describe("Password"),
-    }),
-  },
-  async (args) => {
-    const result = await flowsintPostRequest("/api/auth/token", args, null, true);
-    if (result.success) {
-      // Extract token from response - FastAPI OAuth2 typically returns { access_token: "..." }
-      const resp = result.data;
-      if (resp.access_token) {
-        authToken = resp.access_token;
-      } else {
-        sessionToken = JSON.stringify(resp);
-      }
-      return { content: [{ type: "text", text: JSON.stringify(result.data, null, 2) }] };
-    }
-    return { content: [{ type: "text", text: `Error: ${result.error} (status ${result.status || "unknown"})` }], isError: true };
-  }
-);
-
 server.registerTool(
   "flowsint_get_current_user",
   {
@@ -553,48 +518,46 @@ server.registerTool(
 );
 
 server.registerTool(
-  "flowsint_create_api_key",
+  "flowsint_create_vault_key",
   {
-    description: "Create a new API key for Flowsint.",
+    description:
+      "Store a third-party credential in the Flowsint vault (e.g. an enricher provider API key such as MISTRAL_API_KEY). Vault keys are NOT credentials for the Flowsint API — API auth is the FLOWSINT_TOKEN env var, renewed out-of-band with renew-token.sh.",
     inputSchema: z.object({
-      name: z.string().describe("Name for the API key"),
+      name: z.string().describe("Declarative key name, e.g. MISTRAL_API_KEY"),
+      key: z.string().min(8).describe("The key value to store (provider-issued, or a random secret such as the output of: openssl rand -hex 24)"),
     }),
   },
   async (args) => {
-    const result = await flowsintPostRequest("/api/keys/create", { name: args.name });
+    const result = await flowsintPostRequest("/api/keys/create", { name: args.name, key: args.key });
     return result.success
-      ? { content: [{ type: "text", text: JSON.stringify(result.data, null, 2) }] }
-      : { content: [{ type: "text", text: `Error: ${result.error}` }], isError: true };
+      ? textResult({ created: true, ...result.data })
+      : errorResult(result.error, { status: result.status });
   }
 );
 
 server.registerTool(
-  "flowsint_list_api_keys",
+  "flowsint_list_vault_keys",
   {
-    description: "List all API keys.",
+    description:
+      "List vault key entries (id, name, created_at — key values are never returned by the API). These are third-party service credentials (e.g. enricher provider keys), not Flowsint API auth.",
     inputSchema: z.object({}),
   },
   async () => {
     const result = await flowsintListRequest("/api/keys");
-    return result.success
-      ? { content: [{ type: "text", text: JSON.stringify(result.data, null, 2) }] }
-      : { content: [{ type: "text", text: `Error: ${result.error}` }], isError: true };
+    return result.success ? textResult(result.data) : errorResult(result.error, { status: result.status });
   }
 );
 
 server.registerTool(
   "flowsint_chat_key_exists",
   {
-    description: "Check if a chat key exists.",
-    inputSchema: z.object({
-      key: z.string().describe("Chat key to check"),
-    }),
+    description:
+      "Check whether an AI-chat provider key exists in the vault for the configured user (this is what gates the Flowsint AI chat feature). Server-side check; takes no arguments.",
+    inputSchema: z.object({}),
   },
-  async (args) => {
-    const result = await flowsintPostRequest("/api/keys/chat-key-exists", { key: args.key });
-    return result.success
-      ? { content: [{ type: "text", text: JSON.stringify(result.data, null, 2) }] }
-      : { content: [{ type: "text", text: `Error: ${result.error}` }], isError: true };
+  async () => {
+    const result = await flowsintListRequest("/api/keys/chat-key-exists");
+    return result.success ? textResult(result.data) : errorResult(result.error, { status: result.status });
   }
 );
 

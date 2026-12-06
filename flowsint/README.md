@@ -32,7 +32,26 @@ Environment variables:
 | Variable | Description |
 |----------|-------------|
 | `FLOWSINT_BASE_URL` | Base URL of your Flowsint instance (required, e.g. `https://flowsint.example.com`) |
-| `FLOWSINT_TOKEN` | API/OAuth bearer token — **keep this out of git** |
+| `FLOWSINT_TOKEN` | Bearer JWT obtained from Flowsint login — **keep this out of git**. See "Token renewal" |
+
+## Token renewal
+
+Flowsint authenticates API calls with a JWT from username/password login
+(`POST /api/auth/token`). There is no API-key auth for the API (the `/api/keys`
+vault entries are third-party enricher credentials) and no refresh endpoint,
+so tokens expire and must be renewed periodically.
+
+When calls start returning 401, run the renewal script in a terminal — it asks
+for credentials with hidden input, verifies the new token, and updates
+`FLOWSINT_TOKEN` in your OpenCode config (with a `.bak` backup). Credentials
+never pass through a model or shell history:
+
+```bash
+~/.config/opencode/mcp/flowsint/renew-token.sh
+```
+
+Then restart OpenCode (or reconnect the flowsint MCP server) to pick up the
+new token.
 
 ## Configure in opencode
 
