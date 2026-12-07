@@ -131,6 +131,19 @@ function isLoginRedirect(res) {
 
 // --- Login ------------------------------------------------------------------------
 
+// Overleaf regenerates the session on login (and can rotate it server-side),
+// which also rotates the csurf secret — the pre-login token then gets a plain
+// 403 "Forbidden" on every mutating request. Re-fetch a fresh token from an
+// authenticated HTML page (the dashboard renders the same ol-csrfToken meta).
+async function refreshCsrfToken() {
+  const res = await request("get", "/project", { headers: { Accept: "text/html" } });
+  if (res.status !== 200) return false;
+  const match = String(res.data).match(/ol-csrfToken"\s+content="([^"]+)"/);
+  if (!match) return false;
+  csrfToken = match[1];
+  return true;
+}
+
 async function login() {
   if (!EMAIL || !PASSWORD) {
     throw new Error(
@@ -169,9 +182,12 @@ async function login() {
 
   if (res.status >= 300 && res.status < 400) {
     sessionEstablished = true; // 302 after login = success path
-    return;
-  }
-  if (res.status === 200 && res.data && typeof res.data === "object" && !Array.isArray(res.data)) {
+  } else if (
+    res.status === 200 &&
+    res.data &&
+    typeof res.data === "object" &&
+    !Array.isArray(res.data)
+  ) {
     const redir = res.data.redir;
     if (typeof redir === "string" && /^\/(login|register)/.test(redir)) {
       throw new Error(
@@ -180,13 +196,21 @@ async function login() {
     }
     // Any other redir (e.g. /project, /compromised-password) means the session is live.
     sessionEstablished = true;
-    return;
+  } else {
+    const message = extractErrorMessage(res.data);
+    throw new Error(
+      `Login failed (HTTP ${res.status})${message ? `: ${message}` : ""}. Check OVERLEAF_EMAIL / OVERLEAF_PASSWORD.`
+    );
   }
 
-  const message = extractErrorMessage(res.data);
-  throw new Error(
-    `Login failed (HTTP ${res.status})${message ? `: ${message}` : ""}. Check OVERLEAF_EMAIL / OVERLEAF_PASSWORD.`
-  );
+  // Pick up the post-login CSRF token (the login response rotates the secret).
+  const refreshed = await refreshCsrfToken();
+  if (!refreshed) {
+    console.error(
+      "overleaf-mcp: warning: could not refresh the CSRF token after login; " +
+        "mutating calls may fail with 403 until the next login."
+    );
+  }
 }
 
 // Cheap authenticated call used to confirm the session actually works.
@@ -212,7 +236,9 @@ async function ensureLogin() {
   }
 }
 
-// Authenticated request with one automatic re-login on session expiry.
+// Authenticated request with one automatic re-login on session expiry, plus a
+// one-shot CSRF refresh + retry on 403 (stale token after server-side session
+// rotation).
 async function authedRequest(method, urlPath, opts) {
   await ensureLogin();
   let res = await request(method, urlPath, opts);
@@ -222,6 +248,11 @@ async function authedRequest(method, urlPath, opts) {
     res = await request(method, urlPath, opts);
     if (isLoginRedirect(res)) {
       throw new AuthExpiredError("Overleaf keeps redirecting to the login page — session could not be established.");
+    }
+  }
+  if (res.status === 403 && method !== "get" && method !== "head") {
+    if (await refreshCsrfToken()) {
+      res = await request(method, urlPath, opts);
     }
   }
   return res;
@@ -253,7 +284,7 @@ function httpError(res, action) {
   const message = extractErrorMessage(res.data);
   let hint = "";
   if (res.status === 404) hint = " Not found — wrong id, or this Overleaf version lacks the endpoint.";
-  else if (res.status === 403) hint = " Forbidden — the account lacks permission for this project.";
+  else if (res.status === 403) hint = " Forbidden — stale CSRF token or insufficient permissions.";
   else if (res.status === 429) hint = " Rate limited by the instance — wait a moment and retry.";
   return new Error(`${action} failed (HTTP ${res.status})${message ? `: ${message}` : ""}.${hint}`);
 }
@@ -349,9 +380,9 @@ function looksBinary(buf) {
 
 // --- Project resolution ---------------------------------------------------------------
 
-// Folders created through this server, per project: "dirPath" -> folder id.
-// Overleaf's session API never exposes ids of pre-existing folders, so only
-// folders we create (or that the upload flow creates) can be targeted.
+// Folder id hints, per project: "dirPath" -> folder id. Seeded from the
+// real-time tree and extended as folders are created, so nested writes don't
+// need a fresh tree fetch per segment.
 const folderIds = new Map(); // `${projectId}|${dirPath}` -> id
 
 function folderCacheKey(projectId, dirPath) {
@@ -439,12 +470,12 @@ const server = new McpServer(
     version: "1.0.0",
     title: "Overleaf",
     description:
-      "Manage a self-hosted Overleaf Community Edition instance: projects (list, create, rename, clone, trash, restore, delete) and their files (list, read, write, folders, zip download).",
+      "Manage a self-hosted Overleaf Community Edition instance: projects (list, create, rename, clone, trash, restore, delete) and their files (list, read, write, rename, delete, folders, zip download).",
   },
   {
     capabilities: { tools: {} },
     instructions:
-      "Overleaf Community Edition tools. Typical flows: (1) overleaf_list_projects to find a project (accepts id or exact name); (2) overleaf_list_files then overleaf_read_file to inspect content (reads go through a cached project zip, ~2 min TTL, `refresh` to force); (3) overleaf_write_file to create or fully overwrite a file — it replaces the whole file, so read before editing; missing parent folders are created automatically. Project lifecycle: overleaf_create_project / overleaf_rename_project / overleaf_clone_project / overleaf_trash_project (recoverable) / overleaf_restore_project / overleaf_delete_project (permanent, needs confirm). Limitations: no compile trigger; renaming/moving/deleting pre-existing files or folders is not possible (Overleaf's session API does not expose entity ids outside the real-time protocol) — overwrite files instead, or manage structure in the web UI.",
+      "Overleaf Community Edition tools. Typical flows: (1) overleaf_list_projects to find a project (accepts id or exact name); (2) overleaf_list_files then overleaf_read_file to inspect content (reads go through a cached project zip, ~2 min TTL, `refresh` to force); (3) overleaf_write_file to create or fully overwrite a file — it replaces the whole file, so read before editing; works at the project root and in existing or new subfolders. File structure: overleaf_create_folder / overleaf_rename_file / overleaf_delete_file (delete is permanent, needs confirm). Project lifecycle: overleaf_create_project / overleaf_rename_project / overleaf_clone_project / overleaf_trash_project (recoverable) / overleaf_restore_project / overleaf_delete_project (permanent, needs confirm). Entity ids for structure operations come from the instance's real-time service over socket.io polling; if that is unreachable, writes that need ids will report a clear error. Limitation: no compile trigger (compiling stays in the web UI); no file move (rename + write + delete covers it).",
   }
 );
 
@@ -617,6 +648,145 @@ server.registerTool(
     })
 );
 
+// --- Real-time project tree (socket.io 0.9 xhr-polling) ------------------------
+// The session HTTP API never exposes entity ids (folders/docs/files), which
+// would block root uploads, targeting pre-existing folders, and renaming or
+// deleting existing entities. The real-time service does expose them: when a
+// socket.io client connects with the session cookie and ?projectId=<id>, the
+// server auto-joins the project and emits `joinProjectResponse` carrying the
+// full project document (rootFolder tree with every entity id). Overleaf's
+// real-time speaks socket.io 0.9 — a protocol simple enough to drive with
+// plain HTTP long-polling, so no socket.io dependency is needed.
+//
+// Wire format (verified against a live instance):
+//   GET /socket.io/1/?t=<ts>&projectId=<id>   → "sid:hb:timeout:transports"
+//   GET /socket.io/1/xhr-polling/<sid>?j=<n>  → queued packets, "\u001e"-separated
+//                                               chunks like "1::" (heartbeat)
+//                                               or 5:::{"name":"…","args":[…]}
+//   GET /socket.io/1/xhr-polling/<sid>?disconnect=1  → clean disconnect
+
+const treeCache = new Map(); // projectId -> { project, fetchedAt }
+const TREE_TTL_MS = 60 * 1000;
+
+function parseSocketIoPackets(body) {
+  // Each chunk is "<type>:<json>" or "<type>::<json>"; multiple packets are
+  // separated by \u001e. We only care about event packets, so scan for the
+  // first "{" in each chunk and parse from there.
+  const events = [];
+  for (const chunk of String(body).split("\u001e")) {
+    const start = chunk.indexOf("{");
+    if (start === -1) continue;
+    try {
+      const obj = JSON.parse(chunk.slice(start));
+      if (obj && typeof obj.name === "string") events.push(obj);
+    } catch {
+      /* non-JSON chunk; ignore */
+    }
+  }
+  return events;
+}
+
+async function fetchProjectTree(projectId) {
+  // 1. handshake (session cookie authenticates; projectId selects the room)
+  const hs = await authedRequest("get", "/socket.io/1/", {
+    params: { t: Date.now(), projectId },
+    headers: { Accept: "text/plain" },
+  });
+  if (hs.status !== 200 || typeof hs.data !== "string") {
+    throw new Error(
+      `Real-time handshake failed (HTTP ${hs.status}) — the instance's /socket.io endpoint is unreachable or not a standard Overleaf deployment.`
+    );
+  }
+  const sid = hs.data.split(":")[0];
+  if (!sid) throw new Error("Real-time handshake returned an unexpected payload.");
+
+  // 2. long-poll until joinProjectResponse (or connectionRejected) arrives
+  let project = null;
+  let lastError = null;
+  for (let poll = 1; poll <= 6 && !project; poll++) {
+    const res = await authedRequest("get", `/socket.io/1/xhr-polling/${encodeURIComponent(sid)}`, {
+      params: { j: poll },
+      headers: { Accept: "text/plain" },
+    });
+    if (res.status !== 200) {
+      lastError = new Error(`Real-time polling failed (HTTP ${res.status}).`);
+      continue;
+    }
+    for (const event of parseSocketIoPackets(res.data)) {
+      if (event.name === "connectionRejected") {
+        const reason = (event.args && event.args[0] && event.args[0].message) || "unknown reason";
+        throw new Error(`Real-time service rejected the connection: ${reason}.`);
+      }
+      if (event.name === "joinProjectResponse" && event.args && event.args[0]) {
+        project = event.args[0].project;
+      }
+    }
+  }
+
+  // 3. clean up the socket (best effort)
+  try {
+    await authedRequest("get", `/socket.io/1/xhr-polling/${encodeURIComponent(sid)}`, {
+      params: { disconnect: 1, t: Date.now() },
+      headers: { Accept: "text/plain" },
+    });
+  } catch {
+    /* disconnect is best effort */
+  }
+
+  if (!project) {
+    throw new Error(
+      "Real-time service did not return the project tree" +
+        (lastError ? ` (${lastError.message})` : " within 6 polls") +
+        ". Project writes that need entity ids will fail."
+    );
+  }
+  if (!project.rootFolder || !project.rootFolder[0]) {
+    throw new Error("Real-time project tree has no rootFolder — unexpected instance behaviour.");
+  }
+  return project;
+}
+
+// Cached project tree: { rootId, folders: Map<lowerPath,{id,path}>,
+// entities: Map<lowerPath,{id,type,path}> }.
+async function getTree(projectId) {
+  const hit = treeCache.get(projectId);
+  if (hit && Date.now() - hit.fetchedAt < TREE_TTL_MS) return hit.tree;
+  const project = await fetchProjectTree(projectId);
+  const folders = new Map();
+  const entities = new Map();
+  const root = project.rootFolder[0];
+  const walk = (folder, prefix) => {
+    for (const sub of folder.folders || []) {
+      const p = prefix ? `${prefix}/${sub.name}` : sub.name;
+      folders.set(p.toLowerCase(), { id: String(sub._id), type: "folder", path: p });
+      walk(sub, p);
+    }
+    for (const doc of folder.docs || []) {
+      const p = prefix ? `${prefix}/${doc.name}` : doc.name;
+      entities.set(p.toLowerCase(), { id: String(doc._id), type: "doc", path: p });
+    }
+    for (const file of folder.fileRefs || []) {
+      const p = prefix ? `${prefix}/${file.name}` : file.name;
+      entities.set(p.toLowerCase(), { id: String(file._id), type: "file", path: p });
+    }
+  };
+  walk(root, "");
+  const tree = { rootId: String(root._id), folders, entities };
+  treeCache.set(projectId, { tree, fetchedAt: Date.now() });
+  return tree;
+}
+
+function invalidateTree(projectId) {
+  treeCache.delete(projectId);
+}
+
+// Find a doc/file/folder by path (case-insensitive) via the real-time tree.
+async function findEntityByPath(projectId, filePath) {
+  const tree = await getTree(projectId);
+  const key = normalizePath(filePath).toLowerCase();
+  return tree.entities.get(key) || tree.folders.get(key) || null;
+}
+
 // --- Tools: files ------------------------------------------------------------------
 
 const UPLOAD_ERROR_MESSAGES = {
@@ -628,24 +798,12 @@ const UPLOAD_ERROR_MESSAGES = {
   invalid_upload_request: "The upload request was malformed.",
 };
 
-// List all file paths in a project (docs + binary files; folders are implied by
-// path prefixes). Uses GET /project/:id/entities, falling back to the zip.
-async function listProjectPaths(projectId) {
-  const res = await authedRequest("get", `/project/${encodeURIComponent(projectId)}/entities`, {
-    headers: { Accept: "application/json" },
-  });
-  if (res.status === 200 && res.data && Array.isArray(res.data.entities)) {
-    return res.data.entities.map((e) => e.path);
-  }
-  if (res.status !== 404) throw httpError(res, "File listing");
-  const { zip } = await fetchZip(projectId);
-  return zip.getEntries().filter((e) => !e.isDirectory).map((e) => normalizePath(e.entryName));
-}
-
-// Create (or reuse, when previously created here) the folder chain for a path
-// and return its id, or undefined for the project root.
+// Resolve the folder chain for a path, creating missing folders and reusing
+// existing ones (their ids come from the real-time tree). Returns the target
+// folder id — the project's root folder id when folderParts is empty.
 async function ensureFolderPath(projectId, folderParts) {
-  let folderId; // undefined = project root
+  const tree = await getTree(projectId);
+  let folderId = tree.rootId;
   let dirAcc = "";
   for (const part of folderParts) {
     dirAcc = dirAcc ? `${dirAcc}/${part}` : part;
@@ -654,18 +812,16 @@ async function ensureFolderPath(projectId, folderParts) {
       folderId = folderIds.get(key);
       continue;
     }
-    // If the folder (or something under it) already exists, Overleaf refuses to
-    // create a duplicate — and its session API never exposes ids of pre-existing
-    // folders, so we cannot target it either. Fail with a clear workaround.
-    let paths = [];
-    try {
-      paths = await listProjectPaths(projectId);
-    } catch {
-      /* listing failure is non-fatal here; the create call will tell us */
+    const existing = tree.folders.get(dirAcc.toLowerCase());
+    if (existing) {
+      folderId = existing.id;
+      folderIds.set(key, existing.id);
+      continue;
     }
-    if (paths.some((p) => p === dirAcc || p.startsWith(`${dirAcc}/`))) {
+    // A file (not folder) sitting at this path blocks folder creation.
+    if (tree.entities.has(dirAcc.toLowerCase())) {
       throw new Error(
-        `Folder "${dirAcc}" already exists in the project, but Overleaf's session API does not expose ids of existing folders — this server can only write to the project root or into folders it created itself (overleaf_create_folder). Workaround: write to the project root, or remove/rename the existing folder in the Overleaf web UI.`
+        `Path "${dirAcc}" exists as a file, not a folder — cannot create a folder there. Rename or delete the file first (overleaf_rename_file / overleaf_delete_file).`
       );
     }
     const body = { name: part };
@@ -676,9 +832,7 @@ async function ensureFolderPath(projectId, folderParts) {
     });
     if (res.status !== 200) {
       const msg = extractErrorMessage(res.data);
-      throw new Error(
-        `Could not create folder "${dirAcc}" (HTTP ${res.status})${msg ? `: ${msg}` : ""}. It may already exist under a different case — see overleaf_write_file's limitations.`
-      );
+      throw new Error(`Could not create folder "${dirAcc}" (HTTP ${res.status})${msg ? `: ${msg}` : ""}.`);
     }
     const newId = extractEntityId(res.data);
     if (!newId) {
@@ -690,19 +844,22 @@ async function ensureFolderPath(projectId, folderParts) {
   return folderId;
 }
 
-// Upsert a file by uploading it (multipart field `qqfile`, Uppy-compatible).
-// Overleaf replaces same-name entities in the target folder: text-like files
-// become editable documents, binaries become filestore files.
+// Upsert a file by uploading it (multipart field `qqfile`, Uppy-compatible)
+// into an explicit target folder. Overleaf replaces same-name entities in the
+// target folder: text-like files become editable documents, binaries become
+// filestore files. folderId is always explicit (the upload endpoint rejects
+// uploads without one — the root folder id comes from the real-time tree).
 async function uploadFileToProject(projectId, folderId, fileName, buffer) {
   const form = new FormData();
   form.append("qqfile", buffer, { filename: fileName, contentType: "application/octet-stream" });
   form.append("name", fileName);
   const res = await authedRequest("post", `/Project/${encodeURIComponent(projectId)}/upload`, {
     body: form,
-    params: folderId ? { folder_id: folderId } : undefined,
+    params: { folder_id: folderId },
     headers: { ...form.getHeaders(), Accept: "application/json" },
   });
   invalidateZip(projectId);
+  invalidateTree(projectId);
   if (res.status === 422 && res.data && typeof res.data === "object" && res.data.error) {
     throw new Error(UPLOAD_ERROR_MESSAGES[res.data.error] || `Upload rejected: ${res.data.error}`);
   }
@@ -794,7 +951,7 @@ server.registerTool(
   "overleaf_write_file",
   {
     description:
-      "Create or fully overwrite a file in an Overleaf project (upsert by name — there is no partial edit, so read the file first and write the complete new content). Text-like files (.tex, .bib, .cls, …) become editable Overleaf documents; binary files (pass content_base64) become filestore files. Missing parent folders are created automatically. Limitation: folders that already existed before cannot be targeted (Overleaf's session API does not expose their ids) — write to the project root, or create folders with overleaf_create_folder first.",
+      "Create or fully overwrite a file in an Overleaf project (upsert by name — there is no partial edit, so read the file first and write the complete new content). Text-like files (.tex, .bib, .cls, …) become editable Overleaf documents; binary files (pass content_base64) become filestore files. Works at the project root and inside existing or new subfolders (missing parent folders are created automatically).",
     inputSchema: z.object({
       project: z.string().describe("Project id or exact project name"),
       path: z.string().describe("Target file path, e.g. 'main.tex' or 'sections/intro.tex'"),
@@ -841,7 +998,7 @@ server.registerTool(
   "overleaf_create_folder",
   {
     description:
-      "Create a folder in an Overleaf project and return its id. Folders created here can then be targeted by overleaf_write_file (via parent paths) — pre-existing folders' ids are not exposed by Overleaf's session API.",
+      "Create a folder in an Overleaf project and return its id. Existing folders can be targeted by overleaf_write_file directly via their paths — this tool is only needed when the folder id itself is required (e.g. as a parent for further nesting).",
     inputSchema: z.object({
       project: z.string().describe("Project id or exact project name"),
       name: z.string().min(1).max(150).describe("Folder name"),
@@ -863,7 +1020,73 @@ server.registerTool(
       }
       const folderId = extractEntityId(res.data);
       if (!folderId) throw new Error("Folder created but no id was returned in the response.");
+      invalidateTree(id);
       return textResult({ created: true, project_id: id, folder_id: folderId, name: name.trim() });
+    })
+);
+
+// Rename a doc, file or folder by path. The rename route only changes the
+// entity's own name — the path prefix (parent folder) is untouched.
+server.registerTool(
+  "overleaf_rename_file",
+  {
+    description:
+      "Rename a file or folder in an Overleaf project (path must be exact, case-insensitive match). For folders, only the folder's own name changes — everything inside keeps its relative position. Invalidates the caches.",
+    inputSchema: z.object({
+      project: z.string().describe("Project id or exact project name"),
+      path: z.string().describe("Current path of the file/folder, e.g. 'main.tex' or 'sections'"),
+      new_name: z.string().min(1).max(150).describe("New name (basename only, no slashes)"),
+    }),
+  },
+  async ({ project, path: filePath, new_name }) =>
+    run(async () => {
+      if (new_name.includes("/")) throw new Error("new_name must be a basename without slashes.");
+      const { id } = await resolveProject(project);
+      const entity = await findEntityByPath(id, filePath);
+      if (!entity) {
+        throw new Error(`No file or folder at "${filePath}" in the project.`);
+      }
+      const res = await authedRequest("post", `/project/${encodeURIComponent(id)}/${entity.type}/${encodeURIComponent(entity.id)}/rename`, {
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        body: { name: new_name.trim() },
+      });
+      if (res.status !== 204 && res.status !== 200) throw httpError(res, "Rename");
+      invalidateZip(id);
+      invalidateTree(id);
+      const parent = entity.path.includes("/") ? entity.path.slice(0, entity.path.lastIndexOf("/")) : "";
+      const newPath = parent ? `${parent}/${new_name.trim()}` : new_name.trim();
+      return textResult({ renamed: true, project_id: id, old_path: entity.path, new_path: newPath, entity_type: entity.type });
+    })
+);
+
+// Delete a doc, file or folder by path. Folder deletion removes the whole
+// subtree (Overleaf drops the folder reference; children go with it).
+server.registerTool(
+  "overleaf_delete_file",
+  {
+    description:
+      "Permanently delete a file or folder from an Overleaf project (not recoverable via the API — the project's version history is the only undo). Deleting a folder deletes everything inside it. Requires confirm=true.",
+    inputSchema: z.object({
+      project: z.string().describe("Project id or exact project name"),
+      path: z.string().describe("Path of the file/folder to delete, e.g. 'old-sections'"),
+      confirm: z.boolean().describe("Must be set to true to confirm the deletion"),
+    }),
+  },
+  async ({ project, path: filePath, confirm }) =>
+    run(async () => {
+      if (confirm !== true) {
+        throw new Error("Refusing to delete: set confirm=true. Deletion is permanent (only Overleaf's version history can undo it).");
+      }
+      const { id } = await resolveProject(project);
+      const entity = await findEntityByPath(id, filePath);
+      if (!entity) {
+        throw new Error(`No file or folder at "${filePath}" in the project.`);
+      }
+      const res = await authedRequest("delete", `/project/${encodeURIComponent(id)}/${entity.type}/${encodeURIComponent(entity.id)}`);
+      if (res.status !== 204 && res.status !== 200) throw httpError(res, "Delete");
+      invalidateZip(id);
+      invalidateTree(id);
+      return textResult({ deleted: true, project_id: id, path: entity.path, entity_type: entity.type, subtree: entity.type === "folder" });
     })
 );
 
