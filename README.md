@@ -7,6 +7,7 @@ MCP servers used with [opencode](https://opencode.ai), one directory per server.
 | [`shodan/`](shodan/) | Shodan public data (no API key) | none |
 | [`flowsint/`](flowsint/) | [Flowsint](https://github.com/Flowsint) CTI graphs (API client) | `FLOWSINT_TOKEN` env var |
 | [`openproject/`](openproject/) | [OpenProject](https://www.openproject.org/) work packages & projects (API v3) | `OPENPROJECT_API_KEY` env var |
+| [`overleaf/`](overleaf/) | [Overleaf Community Edition](https://github.com/overleaf/overleaf) projects & files (internal web API) | `OVERLEAF_EMAIL` + `OVERLEAF_PASSWORD` env vars |
 | [`obsidian/`](obsidian/) | [obsidian-mcp-rs](https://github.com/MrRefactoring/obsidian-mcp-rs) wrapper | none |
 
 ## Setup
@@ -17,6 +18,7 @@ Each Node server needs its dependencies installed once:
 cd shodan && npm install
 cd ../flowsint && npm install
 cd ../openproject && npm install
+cd ../overleaf && npm install
 ```
 
 ## opencode configuration
@@ -49,6 +51,15 @@ Point `~/.config/opencode/opencode.jsonc` at this directory:
         "environment": {
           "OPENPROJECT_URL": "https://your-openproject-instance",
           "OPENPROJECT_API_KEY": "<your API key>"
+        }
+      },
+      "overleaf": {
+        "type": "local",
+        "command": ["node", "~/.config/opencode/mcp/overleaf/server.js"],
+        "environment": {
+          "OVERLEAF_URL": "https://your-overleaf-instance",
+          "OVERLEAF_EMAIL": "<your email>",
+          "OVERLEAF_PASSWORD": "<your password>"
         }
       }
     }
