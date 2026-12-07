@@ -6,6 +6,7 @@ MCP servers used with [opencode](https://opencode.ai), one directory per server.
 |--------|-------------|------|
 | [`shodan/`](shodan/) | Shodan public data (no API key) | none |
 | [`flowsint/`](flowsint/) | [Flowsint](https://github.com/Flowsint) CTI graphs (API client) | `FLOWSINT_TOKEN` env var |
+| [`openproject/`](openproject/) | [OpenProject](https://www.openproject.org/) work packages & projects (API v3) | `OPENPROJECT_API_KEY` env var |
 | [`obsidian/`](obsidian/) | [obsidian-mcp-rs](https://github.com/MrRefactoring/obsidian-mcp-rs) wrapper | none |
 
 ## Setup
@@ -15,6 +16,7 @@ Each Node server needs its dependencies installed once:
 ```bash
 cd shodan && npm install
 cd ../flowsint && npm install
+cd ../openproject && npm install
 ```
 
 ## opencode configuration
@@ -39,6 +41,14 @@ Point `~/.config/opencode/opencode.jsonc` at this directory:
         "environment": {
           "FLOWSINT_BASE_URL": "https://your-flowsint-instance",
           "FLOWSINT_TOKEN": "<your token>"
+        }
+      },
+      "openproject": {
+        "type": "local",
+        "command": ["node", "~/.config/opencode/mcp/openproject/server.js"],
+        "environment": {
+          "OPENPROJECT_URL": "https://your-openproject-instance",
+          "OPENPROJECT_API_KEY": "<your API key>"
         }
       }
     }
